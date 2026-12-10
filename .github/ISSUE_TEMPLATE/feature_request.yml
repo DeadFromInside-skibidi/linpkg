@@ -1,0 +1,11 @@
+name: Feature Request
+description: Suggest an improvement to .deb, .rpm, AppImage, or ELF support
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Proposed improvement
+    validations:
+      required: true
