@@ -20,5 +20,7 @@ python -m unittest discover -s tests -v
 | `linpkg/deb.py` | GNU `ar` + `control.tar.gz` + `data.tar.gz` + `md5sums` builder/verifier |
 | `linpkg/rpm.py` | RPM v3.0 Lead, SHA-1/MD5 Headers & gzipped `070701` CPIO builder/verifier |
 | `linpkg/squashfs.py` | SquashFS 4.0 (`hsqs`) writer & reader |
-| `linpkg/appimage.py` | Type-2 AppImage ELF stub + SquashFS assembler |
+| `linpkg/appimage.py` | Type-2 AppImage ELF stub/runtime + SquashFS assembler |
+| `linpkg/inspector.py` | Shared `.deb`/`.rpm`/`.AppImage`/ELF inspection helper |
+| `linpkg/gui.py` | Desktop Tkinter GUI multitool (`linpkg gui`) |
 | `linpkg/__main__.py` | `linpkg` CLI entrypoint |

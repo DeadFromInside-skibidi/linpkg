@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linpkg"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rootless pure-Python .deb, .rpm, Type-2 AppImage (SquashFS 4.0), and ELF RPATH/PT_INTERP builder for Windows/Linux/macOS"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,7 @@ dependencies = [
 
 [project.scripts]
 linpkg = "linpkg.__main__:main"
+linpkg-gui = "linpkg.gui:launch_gui"
 
 [tool.setuptools.packages.find]
 include = ["linpkg*"]

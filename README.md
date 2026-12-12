@@ -50,13 +50,15 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| `linpkg/vfs.py` | Normalizes host files into deterministic POSIX `VfsEntry` trees with `\r\n` → `\n` cleanup and `#!` / `\x7fELF` mode restoration (`0755`) |
-| `linpkg/elfpatch.py` | Pure-Python ELF32/ELF64 parser (`PT_INTERP`, `DT_NEEDED`, `DT_RPATH`, `DT_RUNPATH`) + safe in-place slot string rewriter |
-| `linpkg/deb.py` | GNU `ar` `.deb` builder & verifier (`debian-binary` `2.0\n`, `control.tar.gz`, generated `md5sums`, `data.tar.gz`) |
-| `linpkg/rpm.py` | RPM v3.0 builder & verifier (96B Lead, immutable `SHA1` + `MD5` Signature Header, Main Header tags, gzipped SVR4 `070701` CPIO) |
-| `linpkg/squashfs.py` | Little-endian SquashFS 4.0 (`hsqs`) writer & reader (zlib-compressed 128 KiB file blocks + multi-pass converged 8 KiB metadata tables) |
-| `linpkg/appimage.py` | Wraps `AppDir` (`AppRun`, `.desktop`, SVG icon) inside SquashFS 4.0 appended to a Type-2 ELF runtime stub |
-| `linpkg/__main__.py` | CLI entrypoint (`init`, `build`, `deb`, `rpm`, `appimage`, `patch-elf`, `inspect`, `verify`) |
+| `linpkg/vfs.py` | Normalizes host files into deterministic POSIX `VfsEntry` trees with UTF-8 BOM + `\r\n` → `\n` cleanup, `#!` / `\x7fELF` mode restoration (`0755`), symlinks, and exclude globs |
+| `linpkg/elfpatch.py` | Pure-Python ELF32/ELF64 parser (`PT_INTERP`, `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH` + slot capacities) & safe in-place rewriter (`--to-runpath`, `--replace-needed`, `--clear-rpath`) |
+| `linpkg/deb.py` | GNU `ar` `.deb` builder & verifier with Debian Policy validation, `conffiles`, maintainer scripts, and `md5sums` checking |
+| `linpkg/rpm.py` | RPM v3.0 builder & verifier (96B Lead, `SHA256`+`SHA1`+`MD5` Signature Header, SHA-256 `FILEDIGESTS`, FHS directory hygiene, scriptlets, and gzipped `070701` CPIO) |
+| `linpkg/squashfs.py` | Little-endian SquashFS 4.0 (`hsqs`) writer & reader (zlib-compressed 128 KiB file blocks, multi-block streamed 8 KiB metadata tables, spec-compliant `i_size + 3` directory inodes) |
+| `linpkg/appimage.py` | Wraps `AppDir` (`AppRun`, root `.desktop`, SVG/PNG icon) inside SquashFS 4.0 appended to a Type-2 ELF runtime (or structural stub with warning) |
+| `linpkg/inspector.py` | Unified `.deb`, `.rpm`, `.AppImage`, and ELF verification/inspection helper |
+| `linpkg/gui.py` | Desktop Tkinter (`ttk`) GUI multitool (`linpkg gui` / `linpkg-gui`) for building, inspecting, and patching |
+| `linpkg/__main__.py` | CLI entrypoint (`init`, `build`, `deb`, `rpm`, `appimage`, `patch-elf`, `inspect`, `verify`, `gui`) |
 
 ---
 
@@ -88,8 +90,11 @@ linpkg verify demo\out\myapp_1.0.0_amd64.deb
 linpkg verify demo\out\myapp-1.0.0-1.x86_64.rpm
 linpkg verify demo\out\myapp-1.0.0-x86_64.AppImage
 
-# 4. Patch an ELF binary's RPATH in place
-linpkg patch-elf .\myapp --rpath '$ORIGIN/../lib' -o .\myapp.patched
+# 4. Patch an ELF binary's RPATH in place (or convert DT_RPATH -> DT_RUNPATH)
+linpkg patch-elf .\myapp --rpath '$ORIGIN/../lib' --to-runpath -o .\myapp.patched
+
+# 5. Launch the optional desktop GUI multitool
+linpkg gui
 ```
 
 <details>
@@ -115,11 +120,12 @@ AppImage Type-2 (sqfs@120, 4 files)
 |---|---|---|
 | `linpkg init <dir>` | — | Scaffold `<dir>/package.toml` & sample `dist/myapp` |
 | `linpkg build <package.toml>` | — | Build `.deb`, `.rpm`, and/or `.AppImage` formats configured in TOML |
-| `linpkg deb <source>` | `-o <out.deb>` *(req)*, `--name` *(req)*, `--version`, `--arch`, `--dest` | Build standalone Debian `.deb` |
-| `linpkg rpm <source>` | `-o <out.rpm>` *(req)*, `--name` *(req)*, `--version`, `--arch`, `--dest` | Build standalone RPM v3.0 `.rpm` |
-| `linpkg appimage <source>` | `-o <out.AppImage>` *(req)*, `--name` *(req)*, `--exec` *(req)* | Build standalone Type-2 `.AppImage` |
-| `linpkg patch-elf <binary>` | `--rpath <path>`, `--interp <loader>`, `-o <out>` | Rewrite ELF `PT_INTERP` / `DT_RPATH` / `DT_RUNPATH` within existing slot |
-| `linpkg inspect / verify <file>` | — | Inspect or verify `.deb`, `.rpm`, `.AppImage`, or ELF binary |
+| `linpkg deb <source>` | `-o <out.deb>` *(req)*, `--name` *(req)*, `--version`, `--arch`, `--dest`, `--depends`, `--homepage`, `--exclude` | Build standalone Debian `.deb` |
+| `linpkg rpm <source>` | `-o <out.rpm>` *(req)*, `--name` *(req)*, `--version`, `--release`, `--arch`, `--dest`, `--license`, `--require`, `--exclude` | Build standalone RPM v3.0 `.rpm` |
+| `linpkg appimage <source>` | `-o <out.AppImage>` *(req)*, `--name` *(req)*, `--exec` *(req)*, `--runtime`, `--icon`, `--categories`, `--terminal` | Build standalone Type-2 `.AppImage` |
+| `linpkg patch-elf <binary>` | `--rpath <path>`, `--interp <loader>`, `--to-runpath`, `--clear-rpath`, `--replace-needed OLD=NEW`, `-o <out>` | Rewrite ELF `PT_INTERP` / `DT_RPATH` / `DT_RUNPATH` / `DT_NEEDED` within existing slot |
+| `linpkg inspect / verify <file>` | `--json` | Inspect file tree / ELF slots or verify `.deb`, `.rpm`, `.AppImage` integrity |
+| `linpkg gui` | — | Launch the Windows/macOS/Linux Tkinter GUI multitool |
 
 ```toml
 name        = "myapp"
@@ -155,6 +161,13 @@ dest = "usr/bin/myapp"
 ---
 
 ## 🛠️ Troubleshooting & FAQ
+
+<details>
+<summary><strong>Why did <code>linpkg</code> warn about a structural ELF stub on my <code>.AppImage</code>?</strong></summary>
+
+Pure-Python builds without a downloaded AppImage Type-2 binary use a minimal 120-byte ELF64 header so SquashFS inspection/packaging works cross-platform with zero external binaries. To produce a directly executable `.AppImage` on Linux, pass `--runtime path/to/runtime-x86_64` (or set `[appimage] runtime = "..."` in `package.toml`).
+
+</details>
 
 <details>
 <summary><strong>Why did <code>patch-elf</code> refuse a longer RPATH?</strong></summary>

@@ -2,8 +2,9 @@
 linpkg.deb — Pure-Python Debian ``.deb`` Package Writer & Verifier
 ==================================================================
 Assembles valid GNU ``ar`` ``.deb`` archives (``debian-binary``,
-``control.tar.gz``, and ``data.tar.gz``) with deterministic permissions,
-generated ``md5sums``, and full structural + hash verification.
+``control.tar.gz``, and ``data.tar.gz``) with Debian Policy metadata checks,
+``conffiles``, maintainer scripts, generated ``md5sums``, and full structural
++ hash verification.
 """
 
 from __future__ import annotations
@@ -12,13 +13,32 @@ import gzip
 import hashlib
 import io
 import os
+import re
 import tarfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .vfs import VfsEntry, canonicalize_entries
+from .vfs import VfsEntry, canonicalize_entries, norm_posix_rel, sanitize_text_bytes
 
 AR_MAGIC = b"!<arch>\n"
+
+_DEB_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+_DEB_VER_RE = re.compile(r"^(?:[0-9]+:)?[0-9][A-Za-z0-9.+:~-]*$")
+
+DEB_ARCH_ALIASES = {
+    "x86_64": "amd64",
+    "x64": "amd64",
+    "aarch64": "arm64",
+    "noarch": "all",
+    "armv7hl": "armhf",
+    "i686": "i386",
+}
+
+VALID_DEB_SCRIPTS = {"preinst", "postinst", "prerm", "postrm"}
+
+
+def normalize_deb_arch(arch: str) -> str:
+    return DEB_ARCH_ALIASES.get(arch.strip(), arch.strip())
 
 
 @dataclass
@@ -31,8 +51,34 @@ class DebMeta:
     section: str = "utils"
     priority: str = "optional"
     depends: str = ""
+    recommends: str = ""
+    conflicts: str = ""
+    replaces: str = ""
+    provides: str = ""
     homepage: str = ""
-    scripts: Dict[str, bytes] = field(default_factory=dict)  # postinst, prerm, ...
+    conffiles: List[str] = field(default_factory=list)
+    scripts: Dict[str, bytes] = field(default_factory=dict)  # preinst, postinst, prerm, postrm
+
+
+def validate_deb_meta(meta: DebMeta) -> None:
+    """Validate Debian Policy constraints on package name, version, and fields."""
+    if not _DEB_PKG_RE.match(meta.package):
+        raise ValueError(
+            f"Invalid Debian Package name {meta.package!r}: must be >=2 chars, lowercase [a-z0-9+.-], starting with [a-z0-9]"
+        )
+    if not _DEB_VER_RE.match(meta.version):
+        raise ValueError(
+            f"Invalid Debian Version {meta.version!r}: must start with a digit and use [A-Za-z0-9.+:~-]"
+        )
+    if not meta.architecture.strip():
+        raise ValueError("Debian Architecture cannot be empty")
+    if not meta.maintainer.strip():
+        raise ValueError("Debian Maintainer cannot be empty")
+    if not meta.description.strip():
+        raise ValueError("Debian Description cannot be empty")
+    for sname in meta.scripts:
+        if sname not in VALID_DEB_SCRIPTS:
+            raise ValueError(f"Unsupported Debian maintainer script {sname!r}; expected one of {sorted(VALID_DEB_SCRIPTS)}")
 
 
 def _ar_member(name: str, payload: bytes, mode: int = 0o100644, mtime: int = 1700000000) -> bytes:
@@ -89,12 +135,14 @@ def build_deb(
     output_path: Optional[str] = None,
     epoch: int = 1700000000,
 ) -> bytes:
+    """Build a Debian ``.deb`` archive from *entries* and *meta*."""
+    validate_deb_meta(meta)
     norm = canonicalize_entries(entries, mtime=epoch)
 
-    # Data tarball (./ prefix standard in .deb)
     data_items: List[Tuple[str, str, bytes, str, int, int]] = [("./", "dir", b"", "", 0o755, epoch)]
     md5_lines: List[str] = []
     total_bytes = 0
+    file_paths = set()
     for e in norm:
         tp = "./" + e.path
         if e.kind == "dir":
@@ -102,6 +150,7 @@ def build_deb(
         elif e.kind == "symlink":
             data_items.append((tp, "symlink", b"", e.link_target, 0o777, e.mtime))
         else:
+            file_paths.add(e.path)
             data_items.append((tp, "file", e.data, "", e.mode, e.mtime))
             total_bytes += len(e.data)
             md5 = hashlib.md5(e.data).hexdigest()
@@ -119,10 +168,17 @@ def build_deb(
         f"Installed-Size: {installed_kb}",
         f"Maintainer: {meta.maintainer}",
     ]
-    if meta.depends:
-        ctrl_lines.append(f"Depends: {meta.depends}")
-    if meta.homepage:
-        ctrl_lines.append(f"Homepage: {meta.homepage}")
+    for hdr_name, val in (
+        ("Depends", meta.depends),
+        ("Recommends", meta.recommends),
+        ("Provides", meta.provides),
+        ("Conflicts", meta.conflicts),
+        ("Replaces", meta.replaces),
+        ("Homepage", meta.homepage),
+    ):
+        if val:
+            ctrl_lines.append(f"{hdr_name}: {val}")
+
     desc_lines = [ln.strip() or "." for ln in meta.description.strip().splitlines()]
     ctrl_lines.append(f"Description: {desc_lines[0]}")
     for extra in desc_lines[1:]:
@@ -135,8 +191,17 @@ def build_deb(
         ("./control", "file", control_bytes, "", 0o644, epoch),
         ("./md5sums", "file", md5_bytes, "", 0o644, epoch),
     ]
+    if meta.conffiles:
+        conf_lines: List[str] = []
+        for cf in meta.conffiles:
+            rel = norm_posix_rel(cf)
+            if rel not in file_paths:
+                raise ValueError(f"conffile {cf!r} not found in packaged files")
+            conf_lines.append("/" + rel + "\n")
+        ctrl_items.append(("./conffiles", "file", "".join(conf_lines).encode("utf-8"), "", 0o644, epoch))
+
     for sname in sorted(meta.scripts):
-        raw_scr = meta.scripts[sname].replace(b"\r\n", b"\n")
+        raw_scr = sanitize_text_bytes(meta.scripts[sname])
         ctrl_items.append((f"./{sname}", "file", raw_scr, "", 0o755, epoch))
 
     ctrl_tgz = _build_tar_gz(ctrl_items)
@@ -185,12 +250,19 @@ def verify_deb(deb_bytes: bytes) -> Dict[str, object]:
         raise ValueError("Missing control.tar.gz or data.tar.gz in .deb")
 
     ctrl_files: Dict[str, bytes] = {}
+    ctrl_modes: Dict[str, int] = {}
     with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["control.tar.gz"])), mode="r:") as tf:
         for m in tf.getmembers():
             if m.isfile():
-                ctrl_files[m.name.lstrip("./")] = tf.extractfile(m).read()  # type: ignore[union-attr]
+                cname = m.name.removeprefix("./")
+                ctrl_files[cname] = tf.extractfile(m).read()  # type: ignore[union-attr]
+                ctrl_modes[cname] = m.mode
     if "control" not in ctrl_files:
         raise ValueError("control.tar.gz missing './control'")
+
+    for sname in VALID_DEB_SCRIPTS:
+        if sname in ctrl_modes and not (ctrl_modes[sname] & 0o111):
+            raise ValueError(f"Maintainer script {sname!r} in control.tar.gz is not executable (+x)")
 
     ctrl_meta: Dict[str, str] = {}
     for line in ctrl_files["control"].decode("utf-8").splitlines():
@@ -198,22 +270,45 @@ def verify_deb(deb_bytes: bytes) -> Dict[str, object]:
             k, v = line.split(":", 1)
             ctrl_meta[k.strip()] = v.strip()
 
+    for req in ("Package", "Version", "Architecture", "Maintainer", "Description"):
+        if not ctrl_meta.get(req):
+            raise ValueError(f"control file missing required field {req!r}")
+    if not _DEB_PKG_RE.match(ctrl_meta["Package"]):
+        raise ValueError(f"Invalid Debian Package name in control: {ctrl_meta['Package']!r}")
+    if not _DEB_VER_RE.match(ctrl_meta["Version"]):
+        raise ValueError(f"Invalid Debian Version in control: {ctrl_meta['Version']!r}")
+
     data_files: Dict[str, Tuple[int, bytes]] = {}
+    symlinks: Dict[str, str] = {}
     with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"])), mode="r:") as tf:
         for m in tf.getmembers():
+            rel = m.name.removeprefix("./")
             if m.isfile():
-                data_files[m.name.lstrip("./")] = (m.mode, tf.extractfile(m).read())  # type: ignore[union-attr]
+                data_files[rel] = (m.mode, tf.extractfile(m).read())  # type: ignore[union-attr]
+            elif m.issym():
+                symlinks[rel] = m.linkname
 
     if "md5sums" in ctrl_files:
         for line in ctrl_files["md5sums"].decode("utf-8").splitlines():
             if not line.strip():
                 continue
             digest, fpath = line.split(None, 1)
-            fpath = fpath.lstrip("./")
+            fpath = fpath.removeprefix("./")
             if fpath not in data_files:
                 raise ValueError(f"md5sums references missing file {fpath!r}")
             actual = hashlib.md5(data_files[fpath][1]).hexdigest()
             if actual != digest:
                 raise ValueError(f"MD5 mismatch in .deb for {fpath!r}: expected {digest}, got {actual}")
 
-    return {"control": ctrl_meta, "files": {k: (m, len(b)) for k, (m, b) in data_files.items()}}
+    if "conffiles" in ctrl_files:
+        for line in ctrl_files["conffiles"].decode("utf-8").splitlines():
+            cpath = line.strip().lstrip("/")
+            if cpath and cpath not in data_files:
+                raise ValueError(f"conffiles references missing file /{cpath}")
+
+    return {
+        "control": ctrl_meta,
+        "files": {k: (m, len(b)) for k, (m, b) in data_files.items()},
+        "symlinks": symlinks,
+        "scripts": sorted(k for k in ctrl_files if k in VALID_DEB_SCRIPTS),
+    }
